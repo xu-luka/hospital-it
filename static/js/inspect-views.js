@@ -348,7 +348,7 @@
                     {{ authHint(t) }}
                   </option>
                 </select></div>
-              <div class="form-item" v-if="needPort"><label>位置 / 机柜</label>
+              <div class="form-item"><label>位置 / 机柜</label>
                 <input class="ipt" v-model="form.location" placeholder="选填"></div>
               <div class="form-item" v-if="form.os==='bmc' || form.auth_type==='exporter'"><label>协议</label>
                 <select class="ipt" v-model="form.protocol">
@@ -504,7 +504,6 @@
         all.forEach((o) => { map[o.value] = o.label; });
         return OS_ORDER.filter((k) => map[k]).map((k) => ({ value: k, label: map[k] }));
       },
-      needPort() { return this.form && this.form.os !== 'bmc'; },
       /** 可选的对比通道：排除当前通道（同一通道对比没有意义） */
       cmpChannels() {
         const cur = this.cmp ? this.cmp.curType : '';
@@ -513,7 +512,12 @@
       defaultPort() {
         // exporter 走自己的 HTTP 端点，端口跟 SSH 的 22 完全无关，必须单独给默认值
         if (this.form && this.form.auth_type === 'exporter') return '默认 9182';
-        const m = { linux: 22, windows: 22, switch: 22, bmc: 443, esxi: 443, database: 1433 };
+        // 管理口端口跟协议绑定：协议选 http 却提示 443，会把人直接带进
+        // 「协议与端口不匹配」的坑里（实测踩过：明文打 TLS 口报 Parse Error）
+        if (this.form && this.form.os === 'bmc') {
+          return this.form.protocol === 'http' ? '默认 80' : '默认 443';
+        }
+        const m = { linux: 22, windows: 22, switch: 22, esxi: 443, database: 1433 };
         return '默认 ' + (m[this.form && this.form.os] || '');
       }
     },

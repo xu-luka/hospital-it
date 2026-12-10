@@ -34,8 +34,11 @@ class RedfishClient {
   constructor(server, timeoutMs) {
     const auth = server.auth || {};
     this.host = server.host;
-    this.port = server.port || 443;
+    // 端口缺省必须跟着协议走：协议选 http 却兜底 443，会用明文去撞 TLS 口，
+    // 报「Parse Error: Expected HTTP/」这种完全看不懂的错；反过来 https 打 80
+    // 则是「wrong version number」。两种都是「协议与端口不匹配」，friendlyBmcError 里统一提示。
     this.protocol = server.protocol === 'http' ? 'http:' : 'https:';
+    this.port = server.port || (this.protocol === 'http:' ? 80 : 443);
     this.user = auth.username || '';
     this.pass = auth.password || '';
     this.timeout = timeoutMs;
@@ -343,7 +346,28 @@ async function collectBmc(server, timeoutMs) {
 function friendlyBmcError(e, server) {
   const m = String((e && e.message) || e);
   if (/认证失败/.test(m)) return m;
-  if (/ECONNREFUSED/.test(m)) return '管理口连接被拒绝，请确认 IP 与端口（默认 443）以及管理口服务已启用';
+  // 协议与端口不匹配：明文打 TLS 口 → llhttp 解析炸；TLS 打明文口 → wrong version number。
+  // 这两条原始报错对使用者毫无指向性，必须翻译成「去检查协议和端口配对」。
+  const proto = server && server.protocol === 'http' ? 'http' : 'https';
+  const port = (server && server.port) || (proto === 'http' ? 80 : 443);
+  if (/Expected HTTP\/|HPE_INVALID_CONSTANT|Parse Error/i.test(m)) {
+    return `协议与端口不匹配：当前按 ${proto} 访问 ${port} 端口，但该端口返回的不是明文 HTTP`
+      + `（多半是 ${proto} 打到了 TLS 端口）。请确认管理口的协议与端口配对：https→443、http→80`;
+  }
+  if (/wrong version number|EPROTO|SSL routines/i.test(m)) {
+    return `协议与端口不匹配：当前按 ${proto} 访问 ${port} 端口，但该端口返回的是明文 HTTP`
+      + `（${proto} 打到了非 TLS 端口）。请确认管理口的协议与端口配对：https→443、http→80`;
+  }
+  // 明文 HTTP 打到 TLS 口时，对端可能直接掐连接，Node 只给一句 socket hang up，
+  // 同样是协议与端口不匹配（自测实测到这种形态，别漏）。
+  if (/socket hang up|ECONNRESET/i.test(m)) {
+    return `管理口连接被对端掐断（${proto} ${port}）：常见原因是协议与端口不匹配`
+      + `（${proto} 打到了另一种协议的端口）。请确认协议与端口配对：https→443、http→80`;
+  }
+  if (/ECONNREFUSED/.test(m)) {
+    return `管理口连接被拒绝（${proto} ${port}）：请确认 IP 与端口，以及管理口该服务已启用`
+      + `。若换了协议/端口仍被拒，多半是管理口未开启该服务（Redfish 需固件 3.70+ 且 HTTPS 已启用）`;
+  }
   if (/ETIMEDOUT|请求超时|timed out/i.test(m)) return '管理口连接超时，请检查网络是否可达管理口网段';
   if (/ENOTFOUND|EAI_AGAIN/.test(m)) return '无法解析管理口地址';
   if (/EHOSTUNREACH|ENETUNREACH/.test(m)) return '管理口网络不可达';
