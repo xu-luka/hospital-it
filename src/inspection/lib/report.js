@@ -58,6 +58,16 @@ function pctCell(value, unit, warn, crit) {
   return `<td><span class="badge b-${lv}" style="min-width:44px">${value}${unit}</span></td>`;
 }
 
+/** 毫秒 → 人话时长；锁等待的原始毫秒数直接印在报告里没人读得下去 */
+function formatDurationMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1000) return Math.round(n) + ' ms';
+  if (n < 60000) return round1(n / 1000) + ' 秒';
+  if (n < 3600000) return round1(n / 60000) + ' 分钟';
+  return round1(n / 3600000) + ' 小时';
+}
+
 /** 渲染管理口硬件巡检卡片 */
 function renderBmcCard(r) {
   const hw = r.hw || {};
@@ -207,10 +217,37 @@ function renderDbCard(r, t) {
   const backupLv = backupAgeH === null ? null : levelOf(backupAgeH, t.db_backup_age_warn_h, t.db_backup_age_critical_h);
   const bufLv = db.buffer_hit_pct === null || db.buffer_hit_pct === undefined ? null
     : (db.buffer_hit_pct < t.db_buffer_hit_critical ? 'critical' : db.buffer_hit_pct < t.db_buffer_hit_warn ? 'warning' : 'normal');
-  const lockLv = (db.max_wait_ms && db.max_wait_ms >= t.db_lock_wait_critical_ms) ? 'critical'
-    : (db.max_wait_ms && db.max_wait_ms >= t.db_lock_wait_warn_ms) ? 'warning'
-      : (db.lock_waiters && db.lock_waiters > 0) ? 'warning' : 'normal';
-  const badge = (lv, txt) => lv === null ? '<span style="color:var(--muted)">—</span>'
+  // 锁等待：未采集（null）必须走 null 分支显示「未采集」。
+  // 原写法末尾兜底是 'normal'，null 会被算成「正常」—— 把「查不到」当成「没问题」，
+  // 而这恰恰是最需要人去看的情况。
+  const lockMissing = db.lock_waiters === null || db.lock_waiters === undefined;
+  const lockLv = lockMissing ? null
+    : (db.max_wait_ms && db.max_wait_ms >= t.db_lock_wait_critical_ms) ? 'critical'
+      : (db.max_wait_ms && db.max_wait_ms >= t.db_lock_wait_warn_ms) ? 'warning'
+        : (db.lock_waiters > 0) ? 'warning' : 'normal';
+  const LOCK_SRC_LABEL = {
+    dm_exec_requests: 'DMV 实时（2005+）',
+    sysprocesses: 'sysprocesses（2000 兼容）',
+    'v$session': 'V$SESSION'
+  };
+  const lockSrc = db.lock_source ? (LOCK_SRC_LABEL[db.lock_source] || db.lock_source) : '';
+  const lockTxt = lockMissing
+    ? '—'
+    : db.lock_waiters + ' 个（最长 ' + (db.max_wait_ms || 0) + ' ms）' + (lockSrc ? ' · 口径 ' + lockSrc : '');
+  // 累积计数：瞬时快照会漏采，累计值不会。这一行是「本次没撞上 ≠ 没有阻塞」的兜底。
+  const ws = db.lock_wait_stats;
+  const wsTxt = !ws
+    ? '—'
+    : ws.tasks + ' 次 / 累计 ' + formatDurationMs(ws.wait_ms)
+      + (ws.max_ms === null || ws.max_ms === undefined ? '' : '（单次最长 ' + formatDurationMs(ws.max_ms) + '）');
+  const lockNote = (!lockMissing && db.lock_waiters === 0 && ws)
+    ? '<div class="notemsg">本次采样未撞上锁阻塞。注意：这是瞬时快照，脉冲式阻塞可能漏采；请结合上方「实例启动以来累计」判断。</div>'
+    : '';
+  // lv === null 时必须把文案显示出来。原实现直接返回 '—' 把 txt 丢了，
+  // 于是所有「未采集」都变成了一个破折号 —— 跟「数值为空」长得一模一样，
+  // 读报告的人分不清「没查到」和「查到了但是空」。
+  const badge = (lv, txt) => lv === null
+    ? `<span style="color:var(--muted)">${escapeHtml(txt || '—')}</span>`
     : `<span class="badge b-${lv}">${escapeHtml(txt)}</span>`;
   const healthTable = `
     <div class="sec-title">备份 · 缓存 · 锁等待</div>
@@ -218,10 +255,29 @@ function renderDbCard(r, t) {
     <tbody>
       <tr><td>最近一次备份</td><td>${backupTxt}</td><td>${badge(backupLv, backupAgeH === null ? '未采集' : (backupLv === 'normal' ? '正常' : (backupLv === 'critical' ? '严重滞后' : '偏久')))}</td></tr>
       <tr><td>缓冲命中率</td><td>${db.buffer_hit_pct === null || db.buffer_hit_pct === undefined ? '—' : db.buffer_hit_pct + '%'}</td><td>${badge(bufLv, bufLv === null ? '未采集' : (bufLv === 'normal' ? '正常' : (bufLv === 'critical' ? '过低' : '偏低')))}</td></tr>
-      <tr><td>锁等待会话</td><td>${db.lock_waiters === null || db.lock_waiters === undefined ? '—' : db.lock_waiters + ' 个（最长 ' + (db.max_wait_ms || 0) + ' ms）'}</td><td>${badge(lockLv, lockLv === null ? '未采集' : (lockLv === 'normal' ? '正常' : (lockLv === 'critical' ? '严重阻塞' : '存在等待')))}</td></tr>
-    </tbody></table>`;
+      <tr><td>锁等待会话（本次快照）</td><td>${lockTxt}</td><td>${badge(lockLv, lockLv === null ? '未采集' : (lockLv === 'normal' ? '正常' : (lockLv === 'critical' ? '严重阻塞' : '存在等待')))}</td></tr>
+      <tr><td>锁等待（实例启动以来累计）</td><td>${wsTxt}</td><td>${badge(ws ? 'normal' : null, ws ? '累计值' : '未采集')}</td></tr>
+    </tbody></table>${lockNote}`;
 
-  return `<div class="card-body">${kv}${perfTable}${healthTable}${dbTable}${tsTable}</div>`;
+  // 阻塞源头：只报「有 N 个会话被阻塞」没法排查，得能指到是谁干的
+  let blockerTable = '';
+  if (db.lock_blockers && db.lock_blockers.length) {
+    const rows = db.lock_blockers.map((b) => `<tr>
+      <td>${b.blocker_spid === null || b.blocker_spid === undefined ? '—' : b.blocker_spid}</td>
+      <td>${escapeHtml(b.blocker_login || '—')}</td>
+      <td>${escapeHtml(b.blocker_host || '—')}</td>
+      <td>${escapeHtml(truncate(b.blocker_program || '—', 30))}</td>
+      <td>${b.victim_spid === null || b.victim_spid === undefined ? '—' : b.victim_spid}</td>
+      <td>${escapeHtml(b.wait_type || '—')}</td>
+      <td>${formatDurationMs(b.wait_ms)}</td>
+    </tr>`).join('');
+    blockerTable = `
+    <div class="sec-title">阻塞源头（已等待最久的前 ${db.lock_blockers.length} 个）</div>
+    <table><thead><tr><th>阻塞方会话</th><th>登录名</th><th>来源主机</th><th>程序</th><th>被阻塞会话</th><th>等待类型</th><th>已等待</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+  }
+
+  return `<div class="card-body">${kv}${perfTable}${healthTable}${blockerTable}${dbTable}${tsTable}</div>`;
 }
 
 /** 渲染 ESXi 虚拟化平台巡检卡片 */
@@ -585,6 +641,13 @@ function evaluateResult(r, t) {
         : 'warning';
       st = worst(st, lv);
       add(lv, '锁等待会话 ' + db.lock_waiters + ' 个（最长 ' + (db.max_wait_ms || 0) + ' ms）');
+      // 源头信息直接进 reasons —— 告警里能指到人，比只给一个数字有用得多
+      const top = (db.lock_blockers || [])[0];
+      if (top) {
+        add(lv, '阻塞源头会话 ' + (top.blocker_spid === null ? '未知' : top.blocker_spid)
+          + '（' + (top.blocker_login || '未知账号') + ' @ ' + (top.blocker_host || '未知主机')
+          + (top.blocker_program ? ' / ' + truncate(top.blocker_program, 30) : '') + '）');
+      }
     }
     r.status = st;
     r.reasons = reasons;

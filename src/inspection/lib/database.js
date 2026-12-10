@@ -48,6 +48,129 @@ function friendlyOracleError(e) {
   return 'Oracle 采集失败: ' + truncate(m, 200);
 }
 
+/* ---------------- 锁等待采集口径 ---------------- */
+/*
+ * 锁等待必须分两层看，缺一层结论就是错的：
+ *   ① 瞬时快照 —— 只反映采样那一瞬间，脉冲式阻塞大概率漏采；
+ *   ② 累积计数 —— 实例启动以来的累计，不漏，但要看「这一轮新增了多少」必须两次采样做差分。
+ * 口径上只认真锁：被「真实会话」阻塞、且等待类型是锁（LCK_M_* / enq*）。
+ * latch、CXPACKET、IO 等非锁等待一律不算 —— 指标名叫「锁等待」就不能混进别的东西。
+ * 所有 SQL 与行解析都抽成下面的常量 / 纯函数，便于 scripts/db-lockwait-selftest.js 离线校验。
+ */
+
+// SQL Server 2005+：blocking_session_id 的负值不是会话
+// （-2 孤立分布式事务 / -3 死锁恢复 / -4 latch 等待 / -5 未知），用 > 0 排除；
+// wait_type LIKE 'LCK_M_%' 只留锁等待。
+const MSSQL_LOCK_SQL =
+  "SELECT COUNT(*) AS waiters, ISNULL(MAX(wait_time), 0) AS max_wait " +
+  "FROM sys.dm_exec_requests WHERE blocking_session_id > 0 AND wait_type LIKE 'LCK_M_%'";
+
+// SQL Server 2000 降级（没有 dm_exec_requests）：只认 blocked > 0，
+// 不再用 waittype 魔法数字（0x0200 CXPACKET / 0x0400 PAGEIOLATCH / 0x0800 IO_COMPLETION）
+// 把非锁等待算进来。
+const MSSQL_LOCK_SQL_2000 =
+  "SELECT COUNT(*) AS waiters, ISNULL(MAX(waittime), 0) AS max_wait " +
+  "FROM master..sysprocesses WHERE blocked > 0 AND waittime > 0";
+
+// 阻塞源头（head blocker）定位：只报「有 N 个会话被阻塞」没法排查，得能指到人。
+const MSSQL_BLOCKER_SQL =
+  "SELECT TOP 5 r.session_id AS victim_spid, r.blocking_session_id AS blocker_spid, " +
+  "r.wait_type, r.wait_time, r.wait_resource, " +
+  "s.login_name AS victim_login, s.host_name AS victim_host, s.program_name AS victim_program, " +
+  "b.login_name AS blocker_login, b.host_name AS blocker_host, b.program_name AS blocker_program " +
+  "FROM sys.dm_exec_requests r " +
+  "LEFT JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id " +
+  "LEFT JOIN sys.dm_exec_sessions b ON b.session_id = r.blocking_session_id " +
+  "WHERE r.blocking_session_id > 0 AND r.wait_type LIKE 'LCK_M_%' " +
+  "ORDER BY r.wait_time DESC";
+
+// 累积计数（实例启动以来）：快照会漏采，这层不漏；趋势要用两次采样差分。
+const MSSQL_WAITSTAT_SQL =
+  "SELECT ISNULL(SUM(waiting_tasks_count), 0) AS tasks, ISNULL(SUM(wait_time_ms), 0) AS wait_ms, " +
+  "ISNULL(MAX(max_wait_time_ms), 0) AS max_ms FROM sys.dm_os_wait_stats WHERE wait_type LIKE 'LCK_M_%'";
+
+// Oracle：被会话阻塞，或等待事件是 enq*（入队 / 锁）。不再整类算
+// WAIT_CLASS IN ('Application','Concurrency') —— 那里面混着非锁等待。
+const ORA_LOCK_SQL =
+  "SELECT COUNT(*) AS WAITERS, NVL(MAX(SECONDS_IN_WAIT), 0) AS MAX_WAIT FROM V$SESSION " +
+  "WHERE TYPE = 'USER' AND STATE = 'WAITING' AND (BLOCKING_SESSION IS NOT NULL OR EVENT LIKE 'enq%')";
+
+// Oracle 阻塞源头。列别名用双引号保留小写，好和 SQL Server 侧共用同一个解析函数。
+const ORA_BLOCKER_SQL =
+  "SELECT * FROM (SELECT s.SID AS \"victim_spid\", s.BLOCKING_SESSION AS \"blocker_spid\", " +
+  "s.EVENT AS \"wait_type\", s.SECONDS_IN_WAIT * 1000 AS \"wait_time\", " +
+  "TO_CHAR(s.ROW_WAIT_OBJ#) || '#' || TO_CHAR(s.ROW_WAIT_BLOCK#) AS \"wait_resource\", " +
+  "s.USERNAME AS \"victim_login\", s.MACHINE AS \"victim_host\", s.PROGRAM AS \"victim_program\", " +
+  "b.USERNAME AS \"blocker_login\", b.MACHINE AS \"blocker_host\", b.PROGRAM AS \"blocker_program\" " +
+  "FROM V$SESSION s LEFT JOIN V$SESSION b ON b.SID = s.BLOCKING_SESSION " +
+  "WHERE s.TYPE = 'USER' AND s.STATE = 'WAITING' AND s.BLOCKING_SESSION IS NOT NULL " +
+  "ORDER BY s.SECONDS_IN_WAIT DESC) WHERE ROWNUM <= 5";
+
+// Oracle 累积：TIME_WAITED 单位是厘秒，×10 换成毫秒。
+const ORA_WAITSTAT_SQL =
+  "SELECT NVL(SUM(TOTAL_WAITS), 0) AS TASKS, NVL(SUM(TIME_WAITED), 0) * 10 AS WAIT_MS " +
+  "FROM V$SYSTEM_EVENT WHERE EVENT LIKE 'enq%'";
+
+function toNum(v) {
+  // 注意：Number(null) === 0、Number('') === 0，直接 Number() 会把「没有值」变成 0，
+  // 「未采集」就被伪装成「采到了 0」。必须先挡掉空值。
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 聚合行 → { waiters, max_wait_ms }。
+ * 空行 / NULL / 非数字一律归 0，绝不产出 NaN（NaN 进报告会显示成 "NaN 个"）。
+ * waitScale：把 wait 列换算成毫秒用（Oracle 的 SECONDS_IN_WAIT 是秒，传 1000）。
+ */
+function pickLockAgg(row, waiterKey, waitKey, waitScale) {
+  if (!row) return null;
+  const w = toNum(row[waiterKey]);
+  const m = toNum(row[waitKey]);
+  const scale = waitScale || 1;
+  return {
+    waiters: w === null ? 0 : Math.max(0, Math.round(w)),
+    max_wait_ms: m === null ? 0 : Math.max(0, Math.round(m * scale))
+  };
+}
+
+/** 阻塞源头行归一；所有文本字段兜底成 ''，缺列不炸 */
+function pickBlockerRow(r) {
+  if (!r) return null;
+  const s = (k) => { const v = r[k]; return v === null || v === undefined ? '' : String(v); };
+  const n = (k) => { const v = toNum(r[k]); return v === null ? null : Math.round(v); };
+  const waitMs = n('wait_time');
+  return {
+    victim_spid: n('victim_spid'),
+    blocker_spid: n('blocker_spid'),
+    wait_type: s('wait_type'),
+    wait_ms: waitMs === null ? 0 : Math.max(0, waitMs),
+    wait_resource: s('wait_resource'),
+    victim_login: s('victim_login'),
+    victim_host: s('victim_host'),
+    victim_program: s('victim_program'),
+    blocker_login: s('blocker_login'),
+    blocker_host: s('blocker_host'),
+    blocker_program: s('blocker_program')
+  };
+}
+
+/** 累积计数行归一；wait_ms 需已是毫秒。at 是采样时间戳，趋势层靠它做差分 */
+function pickWaitStats(row, taskKey, waitKey, maxKey) {
+  if (!row) return null;
+  const t = toNum(row[taskKey]);
+  const w = toNum(row[waitKey]);
+  if (t === null && w === null) return null;
+  const m = maxKey ? toNum(row[maxKey]) : null;
+  return {
+    tasks: t === null ? 0 : Math.max(0, Math.round(t)),
+    wait_ms: w === null ? 0 : Math.max(0, Math.round(w)),
+    max_ms: m === null ? null : Math.max(0, Math.round(m)),
+    at: Date.now()
+  };
+}
+
 /* ---------------- SQL Server ---------------- */
 
 function tdsExec(conn, sql) {
@@ -132,7 +255,10 @@ async function collectMssql(server, timeoutMs) {
       last_backup_ms: null,
       buffer_hit_pct: null,
       lock_waiters: null,
-      max_wait_ms: null
+      max_wait_ms: null,
+      lock_source: null,
+      lock_blockers: [],
+      lock_wait_stats: null
     };
 
     // 1. 版本
@@ -209,15 +335,37 @@ async function collectMssql(server, timeoutMs) {
         db.buffer_hit_pct = round1(Number(hr[0].hit_pct));
       }
     } catch (e) { /* 忽略 */ }
+    // 6c. 锁等待：瞬时快照 → 阻塞源头 → 累积计数，逐层降级、逐层静默跳过
     try {
-      const wr = await tdsExec(conn,
-        "SELECT COUNT(*) AS waiters, MAX(waittime) AS max_wait FROM master..sysprocesses " +
-        "WHERE (blocked > 0 OR (waittype <> 0x00 AND waittype NOT IN (0x0200,0x0400,0x0800))) AND waittime > 0");
-      if (wr.length) {
-        db.lock_waiters = Number(wr[0].waiters) || 0;
-        db.max_wait_ms = Number(wr[0].max_wait) || 0;
+      const wr = await tdsExec(conn, MSSQL_LOCK_SQL);
+      const agg = pickLockAgg(wr[0], 'waiters', 'max_wait');
+      if (agg) {
+        db.lock_waiters = agg.waiters;
+        db.max_wait_ms = agg.max_wait_ms;
+        db.lock_source = 'dm_exec_requests';
       }
-    } catch (e) { /* 忽略 */ }
+    } catch (e) {
+      // SQL Server 2000 没有 dm_exec_requests，降级到 sysprocesses
+      try {
+        const wr2 = await tdsExec(conn, MSSQL_LOCK_SQL_2000);
+        const agg2 = pickLockAgg(wr2[0], 'waiters', 'max_wait');
+        if (agg2) {
+          db.lock_waiters = agg2.waiters;
+          db.max_wait_ms = agg2.max_wait_ms;
+          db.lock_source = 'sysprocesses';
+        }
+      } catch (e2) { /* 忽略 */ }
+    }
+    if (db.lock_source === 'dm_exec_requests') {
+      try {
+        const br2 = await tdsExec(conn, MSSQL_BLOCKER_SQL);
+        db.lock_blockers = br2.map(pickBlockerRow).filter(Boolean);
+      } catch (e) { /* 忽略 */ }
+      try {
+        const sr = await tdsExec(conn, MSSQL_WAITSTAT_SQL);
+        db.lock_wait_stats = pickWaitStats(sr[0], 'tasks', 'wait_ms', 'max_ms');
+      } catch (e) { /* 忽略 */ }
+    }
 
     try { conn.close(); } catch (e) { /* 忽略 */ }
     return {
@@ -292,7 +440,10 @@ async function collectOracle(server, timeoutMs) {
       last_backup_ms: null,
       buffer_hit_pct: null,
       lock_waiters: null,
-      max_wait_ms: null
+      max_wait_ms: null,
+      lock_source: null,
+      lock_blockers: [],
+      lock_wait_stats: null
     };
 
     // 1. 版本与实例
@@ -374,15 +525,23 @@ async function collectOracle(server, timeoutMs) {
         db.buffer_hit_pct = round1(Number(hr[0].HIT_PCT));
       }
     } catch (e) { /* 忽略 */ }
+    // 5c. 锁等待：瞬时快照 → 阻塞源头 → 累积计数（无权限时逐层静默跳过）
     try {
-      const wr = await withTimeout(oracleQuery(conn,
-        "SELECT COUNT(*) AS WAITERS, MAX(SECONDS_IN_WAIT) AS MAX_WAIT FROM V$SESSION " +
-        "WHERE STATE='WAITING' AND (WAIT_CLASS IN ('Application','Concurrency') OR EVENT LIKE 'enq%')"),
-        15000, '锁等待查询');
-      if (wr.length) {
-        db.lock_waiters = Number(wr[0].WAITERS) || 0;
-        db.max_wait_ms = (Number(wr[0].MAX_WAIT) || 0) * 1000;
+      const wr = await withTimeout(oracleQuery(conn, ORA_LOCK_SQL), 15000, '锁等待查询');
+      const agg = pickLockAgg(wr[0], 'WAITERS', 'MAX_WAIT', 1000);
+      if (agg) {
+        db.lock_waiters = agg.waiters;
+        db.max_wait_ms = agg.max_wait_ms;
+        db.lock_source = 'v$session';
       }
+    } catch (e) { /* 忽略 */ }
+    try {
+      const br2 = await withTimeout(oracleQuery(conn, ORA_BLOCKER_SQL), 15000, '阻塞源头查询');
+      db.lock_blockers = br2.map(pickBlockerRow).filter(Boolean);
+    } catch (e) { /* 忽略 */ }
+    try {
+      const sr = await withTimeout(oracleQuery(conn, ORA_WAITSTAT_SQL), 15000, '锁等待累计查询');
+      db.lock_wait_stats = pickWaitStats(sr[0], 'TASKS', 'WAIT_MS', null);
     } catch (e) { /* 忽略 */ }
 
     try { await conn.close(); } catch (e) { /* 忽略 */ }
@@ -420,4 +579,12 @@ async function collectDatabase(server, timeoutMs) {
   }
 }
 
-module.exports = { collectDatabase };
+module.exports = {
+  collectDatabase,
+  // 导出给 scripts/db-lockwait-selftest.js 离线校验口径与解析
+  SQL: {
+    MSSQL_LOCK_SQL, MSSQL_LOCK_SQL_2000, MSSQL_BLOCKER_SQL, MSSQL_WAITSTAT_SQL,
+    ORA_LOCK_SQL, ORA_BLOCKER_SQL, ORA_WAITSTAT_SQL
+  },
+  pickLockAgg, pickBlockerRow, pickWaitStats
+};
