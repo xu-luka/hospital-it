@@ -46,11 +46,17 @@ ok(!/dm_exec_connections/i.test(allSql), '任何 SQL 都不许查 dm_exec_connec
 ok(!/client_net_address/i.test(allSql), '任何 SQL 都不许用 client_net_address');
 ok(!/connect_time/i.test(allSql), '任何 SQL 都不许用 connect_time（连接存活时长不是等待时长）');
 ok(!/DATEDIFF\s*\(\s*ms/i.test(allSql), '任何 SQL 都不许用 DATEDIFF(ms, ...) 冒充等待时长');
+// 2026-12-11 实测踩坑：dm_exec_requests.wait_time 是「请求自启动以来跨所有等待类型累加」，
+// 长事务会堆到 25313357708 ms（≈293 天）这种数，读起来像锁等了九个月。
+ok(!/MAX\s*\(\s*wait_time\s*\)/i.test(allSql), '不许用 MAX(wait_time)：那是请求累计等待，不是本次锁等待时长');
+ok(/dm_os_waiting_tasks/.test(S.MSSQL_LOCK_SQL), 'SQL Server 侧必须走 sys.dm_os_waiting_tasks');
+ok(/MAX\s*\(\s*wait_duration_ms\s*\)/i.test(S.MSSQL_LOCK_SQL), '等待时长必须取 wait_duration_ms（本次真实等待）');
+ok(/COUNT\s*\(\s*DISTINCT\s+session_id\s*\)/i.test(S.MSSQL_LOCK_SQL), '必须 COUNT(DISTINCT session_id)：并行查询一个会话占多个 task');
 
 ok(/blocking_session_id\s*>\s*0/.test(S.MSSQL_LOCK_SQL), '阻塞会话必须用 > 0（负值不是会话）');
 ok(!/<>\s*0/.test(S.MSSQL_LOCK_SQL), '不许用 <> 0：会把 -2/-3/-4/-5 也算成会话');
 ok(/LCK_M_%/.test(S.MSSQL_LOCK_SQL), '必须限定 wait_type LIKE LCK_M_%，只留锁等待');
-ok(/ISNULL\s*\(\s*MAX\s*\(\s*wait_time\s*\)/i.test(S.MSSQL_LOCK_SQL), 'MAX 无行时返回 NULL，必须 ISNULL 兜底');
+ok(/ISNULL\s*\(\s*MAX\s*\(\s*wait_duration_ms\s*\)/i.test(S.MSSQL_LOCK_SQL), 'MAX 无行时返回 NULL，必须 ISNULL 兜底');
 
 ok(/sysprocesses/.test(S.MSSQL_LOCK_SQL_2000), '2000 降级走 sysprocesses');
 ok(/blocked\s*>\s*0/.test(S.MSSQL_LOCK_SQL_2000), '2000 降级只认 blocked > 0');
@@ -58,9 +64,13 @@ ok(!/0x0200|0x0400|0x0800/i.test(S.MSSQL_LOCK_SQL_2000), '不许用 waittype 魔
 ok(!/\bOR\b/i.test(S.MSSQL_LOCK_SQL_2000), '2000 降级口径不许用 OR 把非阻塞等待混进来');
 
 ok(/TOP\s+5/.test(S.MSSQL_BLOCKER_SQL), '阻塞源头取 TOP 5');
-ok(/ORDER BY\s+r\.wait_time\s+DESC/i.test(S.MSSQL_BLOCKER_SQL), '阻塞源头按等待时长倒序');
+ok(/ORDER BY\s+w\.wait_duration_ms\s+DESC/i.test(S.MSSQL_BLOCKER_SQL), '阻塞源头按本次等待时长倒序');
 ok(/blocking_session_id\s*>\s*0/.test(S.MSSQL_BLOCKER_SQL), '阻塞源头同样只认真会话');
 ok(/LCK_M_%/.test(S.MSSQL_BLOCKER_SQL), '阻塞源头同样只取锁等待');
+// 现场实测：open_transaction_count / most_recent_sql_handle 是 SQL Server 2008 才有的列，
+// 2005 上查这两列直接报「列名无效」，整条 blocker 查询失败。
+ok(!/open_transaction_count/i.test(allSql), '不许用 open_transaction_count（SQL 2008+ 才有，2005 会报列名无效）');
+ok(!/most_recent_sql_handle/i.test(allSql), '不许用 most_recent_sql_handle（SQL 2008+ 才有）');
 
 ok(/dm_os_wait_stats/.test(S.MSSQL_WAITSTAT_SQL), '累积计数走 dm_os_wait_stats（快照会漏采，累计不会）');
 ok(/LCK_M_%/.test(S.MSSQL_WAITSTAT_SQL), '累积计数同样只统计锁等待');

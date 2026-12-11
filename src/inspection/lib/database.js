@@ -58,31 +58,39 @@ function friendlyOracleError(e) {
  * 所有 SQL 与行解析都抽成下面的常量 / 纯函数，便于 scripts/db-lockwait-selftest.js 离线校验。
  */
 
-// SQL Server 2005+：blocking_session_id 的负值不是会话
-// （-2 孤立分布式事务 / -3 死锁恢复 / -4 latch 等待 / -5 未知），用 > 0 排除；
-// wait_type LIKE 'LCK_M_%' 只留锁等待。
+// SQL Server 2005+：走 sys.dm_os_waiting_tasks。
+// ★ 等待时长必须用 wait_duration_ms（本次这次等待的真实时长），
+//   不能用 sys.dm_exec_requests.wait_time —— 那是「该请求自启动以来跨所有等待类型
+//   累加的等待时间」，长事务会把它堆到几十万甚至上百万秒（实测出现过 25313357708 ms ≈ 293 天），
+//   读起来像「锁等了九个月」，实际只是那个请求挂得久。这是踩过的坑，别改回去。
+// blocking_session_id 的负值不是会话（-2 孤立分布式事务 / -3 死锁恢复 / -4 latch 等待 / -5 未知），
+// 用 > 0 排除；wait_type LIKE 'LCK_M_%' 只留锁等待。
+// 用 COUNT(DISTINCT session_id) 而不是 COUNT(*)：并行查询一个会话会占多个 task，
+// 数 task 会把会话数夸大。
 const MSSQL_LOCK_SQL =
-  "SELECT COUNT(*) AS waiters, ISNULL(MAX(wait_time), 0) AS max_wait " +
-  "FROM sys.dm_exec_requests WHERE blocking_session_id > 0 AND wait_type LIKE 'LCK_M_%'";
+  "SELECT COUNT(DISTINCT session_id) AS waiters, ISNULL(MAX(wait_duration_ms), 0) AS max_wait " +
+  "FROM sys.dm_os_waiting_tasks WHERE blocking_session_id > 0 AND wait_type LIKE 'LCK_M_%'";
 
-// SQL Server 2000 降级（没有 dm_exec_requests）：只认 blocked > 0，
+// SQL Server 2000 降级（没有 dm_os_waiting_tasks / dm_exec_requests）：只认 blocked > 0，
 // 不再用 waittype 魔法数字（0x0200 CXPACKET / 0x0400 PAGEIOLATCH / 0x0800 IO_COMPLETION）
-// 把非锁等待算进来。
+// 把非锁等待算进来。sysprocesses.waittime 本身就是当前等待时长，口径正确。
 const MSSQL_LOCK_SQL_2000 =
   "SELECT COUNT(*) AS waiters, ISNULL(MAX(waittime), 0) AS max_wait " +
   "FROM master..sysprocesses WHERE blocked > 0 AND waittime > 0";
 
 // 阻塞源头（head blocker）定位：只报「有 N 个会话被阻塞」没法排查，得能指到人。
+// 同样取 wait_duration_ms；只用到 dm_exec_sessions 的 login_name / host_name / program_name，
+// 这三列 SQL Server 2005 就有（open_transaction_count 与 most_recent_sql_handle 是 2008 才有的，别用）。
 const MSSQL_BLOCKER_SQL =
-  "SELECT TOP 5 r.session_id AS victim_spid, r.blocking_session_id AS blocker_spid, " +
-  "r.wait_type, r.wait_time, r.wait_resource, " +
+  "SELECT TOP 5 w.session_id AS victim_spid, w.blocking_session_id AS blocker_spid, " +
+  "w.wait_type, w.wait_duration_ms AS wait_time, w.resource_description AS wait_resource, " +
   "s.login_name AS victim_login, s.host_name AS victim_host, s.program_name AS victim_program, " +
   "b.login_name AS blocker_login, b.host_name AS blocker_host, b.program_name AS blocker_program " +
-  "FROM sys.dm_exec_requests r " +
-  "LEFT JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id " +
-  "LEFT JOIN sys.dm_exec_sessions b ON b.session_id = r.blocking_session_id " +
-  "WHERE r.blocking_session_id > 0 AND r.wait_type LIKE 'LCK_M_%' " +
-  "ORDER BY r.wait_time DESC";
+  "FROM sys.dm_os_waiting_tasks w " +
+  "LEFT JOIN sys.dm_exec_sessions s ON s.session_id = w.session_id " +
+  "LEFT JOIN sys.dm_exec_sessions b ON b.session_id = w.blocking_session_id " +
+  "WHERE w.blocking_session_id > 0 AND w.wait_type LIKE 'LCK_M_%' " +
+  "ORDER BY w.wait_duration_ms DESC";
 
 // 累积计数（实例启动以来）：快照会漏采，这层不漏；趋势要用两次采样差分。
 const MSSQL_WAITSTAT_SQL =
